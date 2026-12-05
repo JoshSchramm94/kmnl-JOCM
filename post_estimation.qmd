@@ -1,0 +1,903 @@
+---
+title: "K-MNL Post-Estimation"
+date: "`r Sys.Date()`"
+date-format: long
+format:
+  html:
+    toc: true
+    toc-location: left
+    code-fold: false
+    code-link: true
+    code-overflow: wrap
+    code-tools: true
+    code-copy: true
+editor: visual
+mainfont: Lucida Sans Unicode
+editor_options: 
+  chunk_output_type: console
+---
+
+# Preparation
+
+First, load all relevant packages required for the analysis.
+
+```{r, message=FALSE, warning=FALSE}
+rm(list = ls())
+library(tidyverse)
+library(furrr)
+library(purrr)
+library(microbenchmark)
+library(corrplot)
+library(DT)
+library(logitr)
+library(Rcpp)
+library(bayesm)
+library(mlogit)
+library(gmnl)
+library(mlogit)
+library(future)
+library(ggpubr)
+library(gt)
+library(patchwork)
+```
+
+Next, load the relevant functions for K-MNL.
+
+```{r}
+# helper functions
+source("../funs.R")
+sourceCpp("../cpp/mnl_newton_fast.cpp")
+```
+
+# Camera dataframe
+
+For this tutorial, we use the `camera` data frame from `bayesm`. First, we load the data frame.
+
+```{r}
+data("camera")
+```
+
+# Read in results
+
+```{r}
+bayesm_res <- readRDS("results/bayesm_results.rds")
+gmnl_res <- readRDS("results/gmnl_results.rds")
+kmnl_res <- readRDS("results/kmnl_results.rds")
+kmnl_res_kres <- readRDS("results/different_ks.rds")
+kmnl_res_boot <- readRDS("results/kmnl_results_bootstrapped.rds")
+kmnl_res_boot_se <- readRDS("results/kmnl_results_bootstrapped_se.rds")
+mnl_res <- readRDS("results/mnl_results.rds")
+
+# read in man price
+mp <- read.csv("results/price_info.csv")[["mw"]]
+```
+
+# General information
+
+## bayesm
+
+For running HB-MNL, we ran 50,000 iterations, of which the first 10,000 were used for warm-up purposes. Further, we used a thinning parameter of 10. Thus, we use 4,000 posterior draws for the analysis.
+
+## GMNL
+
+We tested a K size from 2 to 15. The results are displayed below. We chose K = 8, given that the BIC is raising afterwards again.
+
+```{r}
+map(gmnl_res, function(x) {
+  data.frame(aic = AIC(x), bic = BIC(x))
+}) %>%
+  list_rbind() %>%
+  mutate(class = seq.int(15)[-1])
+
+gmnl_res <- gmnl_res[[7]]
+Q <- gmnl_res$Q
+```
+
+## KMNL
+
+For kmnl we chose K = 18.
+
+# Mean, SD, Omega
+
+## bayesm vs. kmnl
+
+### k = 18
+
+Scaling factor (price bayesm divided by price kmnl).
+
+```{r}
+(scf <- (colMeans(bayesm_res$b[-c(1:1000), ])[10]) / (kmnl_res$estimates[["mw"]][10]))
+```
+
+Mean
+
+```{r}
+data.frame(
+  vars = kmnl_res$estimates[["predictors"]],
+  bayesm = colMeans(bayesm_res$b[-c(1:1000), ]),
+  kmnl = kmnl_res$estimates[["mw"]]
+) %>%
+  mutate(kmnl_adj = kmnl * scf) %>%
+  mutate_if(is.numeric, round, 2)
+```
+
+SDs
+
+```{r}
+data.frame(
+  vars = kmnl_res$estimates[["predictors"]],
+  bayesm = colMeans(bayesm_res$sd[-c(1:1000), ]),
+  kmnl = kmnl_res$estimates[["sd"]]
+) %>%
+  mutate(kmnl_adj = kmnl * scf) %>%
+  mutate_if(is.numeric, round, 2)
+```
+
+Correlation plot
+
+```{r}
+cor_comp <- matrix(nrow = 10, ncol = 10)
+cor_kmnl <- cov2cor(kmnl_res$omega)
+cor_comp[lower.tri(cor_comp)] <- cor_kmnl[lower.tri(cor_kmnl)]
+bm_cor <- bayesm_res$Cor[, , -c(1:1000)]
+bm_cor <- apply(bm_cor, c(1:2), mean)
+cor_comp[upper.tri(cor_comp)] <- bm_cor[upper.tri(bm_cor)]
+diag(cor_comp) <- 0
+rownames(cor_comp) <- kmnl_res$estimates[["predictors"]]
+colnames(cor_comp) <- kmnl_res$estimates[["predictors"]]
+corrplot(cor_comp, method = "color", addCoef.col = "black")
+```
+
+Bootstrapped results for kMNL
+
+```{r}
+mutate_if(kmnl_res_boot[1:10, ], is.numeric, round, digits = 3)
+```
+
+SEs
+
+```{r}
+kmnl_res_boot_se |>
+  reframe(
+    mw = paste0(
+      sprintf("%.3f", mean(coef)), " [",
+      sprintf("%.3f", sqrt((1 / (n() - 1)) * sum((coef - mean(coef))^2))),
+      "]"
+    ),
+    .by = vars
+  ) |>
+  mutate(vars = ifelse(grepl("_sd", vars), str_sub(vars, 1, -4), vars)) |>
+  mutate(stat = rep(c("mw", "sd"), each = 10)) |>
+  pivot_wider(
+    id_cols = vars,
+    names_from = stat,
+    values_from = mw
+  )
+```
+
+### Different ks
+
+```{r}
+resout <- list()
+for (i in seq.int(length(kmnl_res_kres))) {
+  scf2 <- (colMeans(bayesm_res$b[-c(1:1000), ])[10]) / (kmnl_res_kres[[i]]$estimates[["mw"]][10])
+
+  mus <- data.frame(
+    vars = kmnl_res_kres[[i]]$estimates[["predictors"]],
+    bayesm = colMeans(bayesm_res$b[-c(1:1000), ]),
+    kmnl = kmnl_res_kres[[i]]$estimates[["mw"]]
+  ) %>%
+    mutate(kmnl_adj = kmnl * scf2) %>%
+    mutate_if(is.numeric, round, 2)
+
+  sds <- data.frame(
+    vars = kmnl_res_kres[[i]]$estimates[["predictors"]],
+    bayesm = colMeans(bayesm_res$sd[-c(1:1000), ]),
+    kmnl = kmnl_res_kres[[i]]$estimates[["sd"]]
+  ) %>%
+    mutate(kmnl_adj = kmnl * scf2) %>%
+    mutate_if(is.numeric, round, 2)
+
+  resout[[i]] <- left_join(mus, sds, by = "vars") |>
+    remove_rownames() |>
+    as.data.frame()
+}
+
+names(resout) <- paste0("k", c(5, 8, seq(10, 50, 5)))
+resout
+```
+
+```{r, eval = F}
+muplot <- list_rbind(resout, names_to = "k") |>
+  select(k, vars, kmnl_adj.x) |>
+  mutate(k = parse_number(k)) |>
+  rename("mu" = 3) |>
+  ggplot(aes(x = k, y = mu, color = vars)) +
+  geom_point(alpha = .5, size = 3) +
+  geom_line() +
+  theme_minimal() +
+  labs(x = "K", y = "Mean") +
+  theme(
+    axis.text = element_text(family = "sans", size = 10, colour = "black"),
+    axis.title = element_text(family = "sans", size = 12, colour = "black", face = "bold"),
+    legend.title = element_blank(),
+    legend.text = element_text(family = "sans", size = 12, colour = "black"),
+    plot.title = element_text(family = "sans", size = 14, colour = "black", face = "bold", hjust = 0.5)
+  ) +
+  ggtitle("Mean")
+
+sdplot <- list_rbind(resout, names_to = "k") |>
+  select(k, vars, kmnl_adj.y) |>
+  mutate(k = parse_number(k)) |>
+  rename("sd" = 3) |>
+  ggplot(aes(x = k, y = sd, color = vars)) +
+  geom_point(alpha = .5, size = 3) +
+  geom_line() +
+  theme_minimal() +
+  labs(x = "K", y = "SD") +
+  theme(
+    axis.text = element_text(family = "sans", size = 10, colour = "black"),
+    axis.title = element_text(family = "sans", size = 12, colour = "black", face = "bold"),
+    legend.title = element_blank(),
+    legend.text = element_text(family = "sans", size = 12, colour = "black"),
+    plot.title = element_text(family = "sans", size = 14, colour = "black", face = "bold", hjust = 0.5)
+  ) +
+  ggtitle("Standard Deviation")
+
+pp <- muplot + sdplot + plot_layout(guides = "collect", axes = "collect")
+export::graph2ppt(pp, "varyingk", append = TRUE, height = 6, width = 8)
+```
+
+
+## bayesm vs. mnl
+
+Scaling factor
+
+```{r}
+(scf <- (colMeans(bayesm_res$b[-c(1:1000), ])[[10]]) / (mnl_res$coefficients[[10]]))
+```
+
+Mu
+
+```{r}
+data.frame(
+  vars = names(mnl_res$coefficients),
+  bayesm = colMeans(bayesm_res$b[-c(1:1000), ]),
+  mnl = mnl_res$coefficients
+) %>%
+  mutate(mnl_adj = mnl * scf) %>%
+  mutate_if(is.numeric, round, 2)
+```
+
+## bayesm vs. gmnl
+
+First, we need to calculate means
+
+```{r}
+gmnl_matrix <- data.frame(matrix(coef(gmnl_res)[1:(Q * 10)], nrow = Q, ncol = 10, byrow = T)) |>
+  setNames(kmnl_res$estimates[["predictors"]])
+
+# hier auch angepasst
+pi <- c(0, coef(gmnl_res)[(Q * 10 + 1):length(coef(gmnl_res))])
+pi <- mnl(pi)
+mu <- colSums(gmnl_matrix * pi)
+
+Sigma <-
+  t(gmnl_matrix) %*% as.matrix(gmnl_matrix * pi) - tcrossprod(mu)
+```
+
+Calculate scaling factor
+
+```{r}
+(scf <- (colMeans(bayesm_res$b[-c(1:1000), ])[[10]]) / (mu[[10]]))
+```
+
+Mu
+
+```{r}
+data.frame(
+  vars = colnames(gmnl_matrix),
+  bayesm = colMeans(bayesm_res$b[-c(1:1000), ]),
+  gmnl = mu
+) %>%
+  mutate(gmnl_adj = mu * scf) %>%
+  mutate_if(is.numeric, round, 2)
+```
+
+SDs
+
+```{r}
+data.frame(
+  vars = colnames(gmnl_matrix),
+  bayesm = colMeans(bayesm_res$sd[-c(1:1000), ]),
+  gmnl = sqrt(diag(Sigma))
+) %>%
+  mutate(gmnl_adj = gmnl * scf) %>%
+  mutate_if(is.numeric, round, 2)
+```
+
+Correlation plot
+
+```{r}
+cor_comp <- matrix(nrow = 10, ncol = 10)
+cor_gmnl <- cov2cor(Sigma)
+cor_comp[lower.tri(cor_comp)] <- cor_gmnl[lower.tri(cor_gmnl)]
+cor_comp[upper.tri(cor_comp)] <- bm_cor[upper.tri(bm_cor)]
+diag(cor_comp) <- 0
+rownames(cor_comp) <- colnames(gmnl_matrix)
+colnames(cor_comp) <- colnames(gmnl_matrix)
+corrplot(cor_comp, method = "color", addCoef.col = "black")
+```
+
+# WTP
+
+## bayesm
+
+Calculate prob of positive WTP
+
+```{r}
+set.seed(1234)
+1 - pnorm(0, mean(bayesm_res$b[-c(1:1000), 10]), mean(bayesm_res$sd[-c(1:1000), 10]))
+```
+
+Simulate WTP
+
+```{r}
+set.seed(1234)
+(hbmnlsim <- map(seq.int(1e4), function(i) {
+  repeat {
+    x <- mvtnorm::rmvnorm(1, mean = colMeans(bayesm_res$b[-c(1:1000), ]), sigma = apply(bayesm_res$Sigma[, , -c(1:1000)], c(1:2), mean))
+
+    if (x[1, 10] < 0) {
+      return(as.data.frame(x))
+    }
+  }
+}) %>%
+  list_rbind() %>%
+  mutate(across(-par_10, ~ -1 * .x / par_10 * 100)) %>%
+  reframe(across(-par_10, ~ paste0(sprintf("%.2f", median(.x)), " [", sprintf("%.2f", mad(.x)), "]")))) |>
+  sjmisc::rotate_df()
+```
+
+## kmnl
+
+Calculate percentage of respondents with positive draws
+
+```{r}
+kmnl_res$inds %>%
+  filter(price_lin > 0) %>%
+  pull(size) %>%
+  sum() / 332
+```
+
+Sample
+
+```{r}
+set.seed(1234)
+no <- which(kmnl_res[["inds"]][["price_lin"]] < 0)
+X_ks <- sample(no, size = 1e4, replace = TRUE, prob = c(kmnl_res[["inds"]][no, "size"] / sum(kmnl_res[["inds"]][no, "size"])))
+(kmnlsim <- kmnl_res[["inds"]][no, c(1:10)] %>%
+  as.data.frame() %>%
+  mutate(wgt = table(factor(X_ks, levels = no))) %>%
+  group_by(row_number()) %>%
+  slice(rep(1:n(), times = wgt)) %>%
+  ungroup() %>%
+  select(-c(wgt, ncol(.))) %>%
+  mutate(across(-price_lin, ~ -1 * .x / price_lin * 100)) %>%
+  reframe(across(-price_lin, ~ paste0(sprintf("%.2f", median(.x)), " [", sprintf("%.2f", mad(.x)), "]")))) |>
+  sjmisc::rotate_df()
+```
+
+## MNL
+
+```{r}
+set.seed(1234)
+(mnlsim <- map(seq.int(1e4), function(i) {
+  repeat {
+    x <- mvtnorm::rmvnorm(1, mean = coef(mnl_res), sigma = vcov(mnl_res) * 0)
+
+    if (x[1, 10] < 0) {
+      return(as.data.frame(x))
+    }
+  }
+}) %>%
+  list_rbind() %>%
+  mutate(across(-price_lin, ~ -1 * .x / price_lin * 100)) %>%
+  reframe(across(-price_lin, ~ sprintf("%.2f", median(.x)))) |>
+  sjmisc::rotate_df())
+```
+
+## GMNL
+
+No positive price parameters across the segments
+
+```{r}
+gmnl_res$coefficients[grepl("price_lin", names(gmnl_res$coefficients))] |> unname()
+```
+
+```{r}
+set.seed(1234)
+X_ks <- sample(c(1:Q), size = 10000, replace = TRUE, prob = colMeans(gmnl_res$Wnq))
+(gmnlsim <- matrix(coef(gmnl_res)[1:(Q * 10)], ncol = 10, byrow = TRUE) %>%
+  as.data.frame() %>%
+  mutate(wgt = table(factor(X_ks, levels = seq.int(Q)))) %>%
+  group_by(row_number()) %>%
+  slice(rep(1:n(), times = wgt)) %>%
+  ungroup() %>%
+  select(-c(wgt, ncol(.))) %>%
+  mutate(across(-V10, ~ -1 * .x / V10 * 100)) %>%
+  reframe(across(-V10, ~ paste0(sprintf("%.2f", median(.x)), " [", sprintf("%.2f", mad(.x)), "]")))) |>
+  sjmisc::rotate_df()
+```
+
+# Market scenario
+
+Create scenario
+
+```{r}
+scen <- data.frame(
+  brand = seq.int(1:4),
+  pixels = 1,
+  zoom = 1,
+  video = 1,
+  swivel = 1,
+  wifi = 1
+) %>%
+  mutate(across(pixels:wifi, ~ factor(.x, levels = seq.int(2)))) %>%
+  effects_coding(everything()) %>%
+  mutate(
+    price = c(1.20, 1.10, 1.30, 1.15),
+    price = price - mp
+  ) %>%
+  mutate(nobu = 0) %>%
+  select(nobu, brand_2:price) %>%
+  add_row(nobu = 1) %>%
+  mutate(across(everything(), ~ replace_na(.x, 0)))
+```
+
+Update swivel screen for Sony
+
+```{r}
+scen2 <- scen %>%
+  mutate(swivel_2 = ifelse(brand_2 == 1, 1, swivel_2))
+```
+
+## bayesm
+
+```{r}
+set.seed(1234)
+betai <- mvtnorm::rmvnorm(1e4, mean = colMeans(bayesm_res$b[-c(1:1000), ]), sigma = apply(bayesm_res$Sigma[, , -c(1:1000)], c(1:2), mean))
+
+betai %*% t(as.matrix(scen)) %>%
+  apply(., 1, mnl) %>%
+  t() %>%
+  as.data.frame() %>%
+  reframe(across(everything(), ~ mean(.x)))
+```
+
+Update swivel
+
+```{r}
+betai %*% t(as.matrix(scen2)) %>%
+  apply(., 1, mnl) %>%
+  t() %>%
+  as.data.frame() %>%
+  reframe(across(everything(), ~ mean(.x)))
+```
+
+## kmnl
+
+```{r}
+set.seed(1234)
+X_ks <- sample(seq.int(18), size = 10000, replace = TRUE, prob = kmnl_res[["inds"]][, "size"])
+kmnlsim <- kmnl_res[["inds"]][, c(1:10)] %>%
+  as.data.frame() %>%
+  mutate(wgt = table(factor(X_ks, levels = seq.int(18)))) %>%
+  group_by(row_number()) %>%
+  slice(rep(1:n(), times = wgt)) %>%
+  ungroup() %>%
+  select(-c(wgt, ncol(.)))
+
+as.matrix(kmnlsim) %*% t(as.matrix(scen)) %>%
+  apply(., 1, mnl) %>%
+  apply(., 1, mean)
+```
+
+Update swivel
+
+```{r}
+as.matrix(kmnlsim) %*% t(as.matrix(scen2)) %>%
+  apply(., 1, mnl) %>%
+  apply(., 1, mean)
+```
+
+## MNL
+
+```{r}
+set.seed(1234)
+betai <- mvtnorm::rmvnorm(1e4, mean = coef(mnl_res), sigma = vcov(mnl_res) * 0)
+
+betai %*% t(as.matrix(scen)) %>%
+  apply(., 1, mnl) %>%
+  t() %>%
+  as.data.frame() %>%
+  reframe(across(everything(), ~ mean(.x)))
+```
+
+Update swivel
+
+```{r}
+betai %*% t(as.matrix(scen2)) %>%
+  apply(., 1, mnl) %>%
+  t() %>%
+  as.data.frame() %>%
+  reframe(across(everything(), ~ mean(.x)))
+```
+
+## GMNL
+
+```{r}
+set.seed(1234)
+X_ks <- sample(c(1:Q), size = 1e4, replace = TRUE, prob = colMeans(gmnl_res$Wnq))
+gmnlsim <- matrix(coef(gmnl_res)[1:(Q * 10)], ncol = 10, byrow = TRUE) %>%
+  as.data.frame() %>%
+  mutate(wgt = table(factor(X_ks, levels = seq.int(Q)))) %>%
+  group_by(row_number()) %>%
+  slice(rep(1:n(), times = wgt)) %>%
+  ungroup() %>%
+  select(-c(wgt, ncol(.))) %>%
+  as.matrix()
+
+as.matrix(gmnlsim) %*% t(as.matrix(scen)) %>%
+  apply(., 1, mnl) %>%
+  apply(., 1, mean)
+```
+
+Update swivel
+
+```{r}
+as.matrix(gmnlsim) %*% t(as.matrix(scen2)) %>%
+  apply(., 1, mnl) %>%
+  apply(., 1, mean)
+```
+
+# Elasticities
+
+Prepare scenario for midpoint elasticity
+
+```{r}
+scenelas_midpoint <- data.frame(
+  brand = seq.int(1:4),
+  pixels = 1,
+  zoom = 1,
+  video = 1,
+  swivel = 1,
+  wifi = 1
+) %>%
+  mutate(across(pixels:wifi, ~ factor(.x, levels = seq.int(2)))) %>%
+  effects_coding(everything()) %>%
+  mutate(
+    price = c(1.20, 1.10, 1.30, 1.15)
+  ) %>%
+  mutate(nobu = 0) %>%
+  select(nobu, brand_2:price) %>%
+  add_row(nobu = 1) %>%
+  mutate(across(everything(), ~ replace_na(.x, 0)))
+```
+
+## bayesm
+
+```{r}
+set.seed(1234)
+hbmnlsim <- mvtnorm::rmvnorm(1e4, mean = colMeans(bayesm_res$b[-c(1:1000), ]), sigma = apply(bayesm_res$Sigma[, , -c(1:1000)], c(1:2), mean))
+
+scenelas <- as.matrix(scen)
+
+mnl_elast(scenelas, hbmnlsim, coef = 10, price_mean = mp, og = TRUE)
+```
+
+Midpoint elasticity
+
+```{r}
+output_mp <- matrix(0, nrow = nrow(scenelas_midpoint) - 1, ncol = nrow(scenelas_midpoint))
+for (i in seq.int(nrow(scenelas_midpoint) - 1)) {
+  before <- scenelas_midpoint %>%
+    mutate(
+      price = ifelse(row_number() == i, price - .01 * price, price),
+      price = price - mp,
+      price = ifelse(nobu == 1, 0, price)
+    )
+
+  after <- scenelas_midpoint %>%
+    mutate(
+      price = ifelse(row_number() == i, price + .01 * price, price),
+      price = price - mp,
+      price = ifelse(nobu == 1, 0, price)
+    )
+
+  p0 <- scenelas_midpoint[["price"]][[i]]
+  p1 <- p0 - p0 * .01
+  p2 <- p0 + p0 * .01
+
+  before <- hbmnlsim %*% t(as.matrix(before)) %>%
+    apply(., 1, mnl) %>%
+    t() %>%
+    as.data.frame() %>%
+    reframe(across(everything(), ~ mean(.x)))
+
+  after <- hbmnlsim %*% t(as.matrix(after)) %>%
+    apply(., 1, mnl) %>%
+    t() %>%
+    as.data.frame() %>%
+    reframe(across(everything(), ~ mean(.x)))
+
+  for (k in seq.int(length(before))) {
+    output_mp[i, k] <- ((after[[k]] - before[[k]]) / ((after[[k]] + before[[k]]) / 2)) / ((p2 - p1) / ((p2 + p1) / 2))
+  }
+}
+
+round(output_mp, digits = 3)
+```
+
+## kmnl
+
+```{r}
+set.seed(1234)
+X_ks <- sample(seq.int(18), size = 10000, replace = TRUE, prob = kmnl_res[["inds"]][, "size"])
+kmnlsim <- kmnl_res[["inds"]][, c(1:10)] %>%
+  as.data.frame() %>%
+  mutate(wgt = table(factor(X_ks, levels = seq.int(18)))) %>%
+  group_by(row_number()) %>%
+  slice(rep(1:n(), times = wgt)) %>%
+  ungroup() %>%
+  select(-c(wgt, ncol(.))) %>%
+  as.matrix()
+
+mnl_elast(scenelas, kmnlsim, coef = 10, price_mean = mp, og = TRUE)
+```
+
+Midpoint elasticity
+
+```{r}
+output_mp <- matrix(0, nrow = nrow(scenelas_midpoint) - 1, ncol = nrow(scenelas_midpoint))
+for (i in seq.int(nrow(scenelas_midpoint) - 1)) {
+  before <- scenelas_midpoint %>%
+    mutate(
+      price = ifelse(row_number() == i, price - .01 * price, price),
+      price = price - mp,
+      price = ifelse(nobu == 1, 0, price)
+    )
+
+  after <- scenelas_midpoint %>%
+    mutate(
+      price = ifelse(row_number() == i, price + .01 * price, price),
+      price = price - mp,
+      price = ifelse(nobu == 1, 0, price)
+    )
+
+  p0 <- scenelas_midpoint[["price"]][[i]]
+  p1 <- p0 - p0 * .01
+  p2 <- p0 + p0 * .01
+
+  before <- kmnlsim %*% t(as.matrix(before)) %>%
+    apply(., 1, mnl) %>%
+    t() %>%
+    as.data.frame() %>%
+    reframe(across(everything(), ~ mean(.x)))
+
+  after <- kmnlsim %*% t(as.matrix(after)) %>%
+    apply(., 1, mnl) %>%
+    t() %>%
+    as.data.frame() %>%
+    reframe(across(everything(), ~ mean(.x)))
+
+  for (k in seq.int(length(before))) {
+    output_mp[i, k] <- ((after[[k]] - before[[k]]) / ((after[[k]] + before[[k]]) / 2)) / ((p2 - p1) / ((p2 + p1) / 2))
+  }
+}
+
+round(output_mp, digits = 3)
+```
+
+## MNL
+
+```{r}
+set.seed(1234)
+mnlsim <- mvtnorm::rmvnorm(1, mean = coef(mnl_res), sigma = vcov(mnl_res) * 0)
+
+mnl_elast(scenelas, mnlsim, coef = 10, price_mean = mp, og = TRUE)
+```
+
+Midpoint elasticity
+
+```{r}
+output_mp <- matrix(0, nrow = nrow(scenelas_midpoint) - 1, ncol = nrow(scenelas_midpoint))
+for (i in seq.int(nrow(scenelas_midpoint) - 1)) {
+  before <- scenelas_midpoint %>%
+    mutate(
+      price = ifelse(row_number() == i, price - .01 * price, price),
+      price = price - mp,
+      price = ifelse(nobu == 1, 0, price)
+    )
+
+  after <- scenelas_midpoint %>%
+    mutate(
+      price = ifelse(row_number() == i, price + .01 * price, price),
+      price = price - mp,
+      price = ifelse(nobu == 1, 0, price)
+    )
+
+  p0 <- scenelas_midpoint[["price"]][[i]]
+  p1 <- p0 - p0 * .01
+  p2 <- p0 + p0 * .01
+
+  before <- mnlsim %*% t(as.matrix(before)) %>%
+    apply(., 1, mnl) %>%
+    t() %>%
+    as.data.frame() %>%
+    reframe(across(everything(), ~ mean(.x)))
+
+  after <- mnlsim %*% t(as.matrix(after)) %>%
+    apply(., 1, mnl) %>%
+    t() %>%
+    as.data.frame() %>%
+    reframe(across(everything(), ~ mean(.x)))
+
+  for (k in seq.int(length(before))) {
+    output_mp[i, k] <- ((after[[k]] - before[[k]]) / ((after[[k]] + before[[k]]) / 2)) / ((p2 - p1) / ((p2 + p1) / 2))
+  }
+}
+
+round(output_mp, digits = 3)
+```
+
+## GMNL
+
+```{r}
+set.seed(1234)
+X_ks <- sample(c(1:Q), size = 10000, replace = TRUE, prob = colMeans(gmnl_res$Wnq))
+gmnlsim <- matrix(coef(gmnl_res)[1:(Q * 10)], ncol = 10, byrow = TRUE) %>%
+  as.data.frame() %>%
+  mutate(wgt = table(factor(X_ks, levels = seq.int(Q)))) %>%
+  group_by(row_number()) %>%
+  slice(rep(1:n(), times = wgt)) %>%
+  ungroup() %>%
+  select(-c(wgt, ncol(.))) %>%
+  as.matrix()
+
+mnl_elast(scenelas, gmnlsim, coef = 10, price_mean = mp, og = TRUE)
+```
+
+Midpoint elasticity
+
+```{r}
+output_mp <- matrix(0, nrow = nrow(scenelas_midpoint) - 1, ncol = nrow(scenelas_midpoint))
+for (i in seq.int(nrow(scenelas_midpoint) - 1)) {
+  before <- scenelas_midpoint %>%
+    mutate(
+      price = ifelse(row_number() == i, price - .01 * price, price),
+      price = price - mp,
+      price = ifelse(nobu == 1, 0, price)
+    )
+
+  after <- scenelas_midpoint %>%
+    mutate(
+      price = ifelse(row_number() == i, price + .01 * price, price),
+      price = price - mp,
+      price = ifelse(nobu == 1, 0, price)
+    )
+
+  p0 <- scenelas_midpoint[["price"]][[i]]
+  p1 <- p0 - p0 * .01
+  p2 <- p0 + p0 * .01
+
+  before <- gmnlsim %*% t(as.matrix(before)) %>%
+    apply(., 1, mnl) %>%
+    t() %>%
+    as.data.frame() %>%
+    reframe(across(everything(), ~ mean(.x)))
+
+  after <- gmnlsim %*% t(as.matrix(after)) %>%
+    apply(., 1, mnl) %>%
+    t() %>%
+    as.data.frame() %>%
+    reframe(across(everything(), ~ mean(.x)))
+
+  for (k in seq.int(length(before))) {
+    output_mp[i, k] <- ((after[[k]] - before[[k]]) / ((after[[k]] + before[[k]]) / 2)) / ((p2 - p1) / ((p2 + p1) / 2))
+  }
+}
+
+round(output_mp, digits = 3)
+```
+
+# Diversion ratios
+
+## bayesm
+
+Simulate
+
+```{r}
+set.seed(1234)
+betai <- mvtnorm::rmvnorm(1e4, mean = colMeans(bayesm_res$b[-c(1:1000), ]), sigma = apply(bayesm_res$Sigma[, , -c(1:1000)], c(1:2), mean))
+```
+
+Create scenario
+
+```{r}
+X <- data.frame(
+  brand = seq.int(1:4),
+  pixels = 1,
+  zoom = 1,
+  video = 1,
+  swivel = 1,
+  wifi = 1
+) %>%
+  mutate(across(pixels:wifi, ~ factor(.x, levels = seq.int(2)))) %>%
+  effects_coding(everything()) %>%
+  mutate(
+    price = 1.50 - mp
+  ) %>%
+  mutate(nobu = 0) %>%
+  select(nobu, brand_2:price) %>%
+  add_row(nobu = 1) %>%
+  mutate(across(everything(), ~ replace_na(.x, 0))) |>
+  as.matrix()
+```
+
+Calcualte diversion ratios
+
+```{r}
+D <- mnl_diversion_ratio_removal(X, betai, alt_names = c("canon", "sony", "nikon", "panasonic", "og"))
+
+round(D * 100, 2)
+```
+
+## KMNL
+
+```{r}
+set.seed(1234)
+X_ks <- sample(c(1:18), size = 1e4, replace = TRUE, prob = c(kmnl_res[["inds"]][["size"]] / sum(kmnl_res[["inds"]][["size"]])))
+
+kmnlsim <- kmnl_res[["inds"]][, c(1:10)] %>%
+  as.data.frame() %>%
+  mutate(wgt = table(factor(X_ks, levels = seq.int(18)))) %>%
+  group_by(row_number()) %>%
+  slice(rep(1:n(), times = wgt)) %>%
+  ungroup() %>%
+  select(-c(wgt, ncol(.))) |>
+  as.matrix()
+
+D <- mnl_diversion_ratio_removal(X, kmnlsim, alt_names = c("canon", "sony", "nikon", "panasonic", "og"))
+
+round(D * 100, 2)
+```
+
+## MNL
+
+```{r}
+set.seed(1234)
+mnlsim <- mvtnorm::rmvnorm(1, mean = coef(mnl_res), sigma = vcov(mnl_res) * 0)
+D <- mnl_diversion_ratio_removal(X, mnlsim, alt_names = c("canon", "sony", "nikon", "panasonic", "og"))
+
+round(D * 100, 2)
+```
+
+## GMNL
+
+```{r}
+set.seed(1234)
+X_ks <- sample(c(1:Q), size = 1e4, replace = TRUE, prob = colMeans(gmnl_res$Wnq))
+gmnlsim <- matrix(coef(gmnl_res)[1:(Q * 10)], ncol = 10, byrow = TRUE) %>%
+  as.data.frame() %>%
+  mutate(wgt = table(factor(X_ks, levels = seq.int(Q)))) %>%
+  group_by(row_number()) %>%
+  slice(rep(1:n(), times = wgt)) %>%
+  ungroup() %>%
+  select(-c(wgt, ncol(.))) |>
+  as.matrix()
+
+D <- mnl_diversion_ratio_removal(X, gmnlsim, alt_names = c("canon", "sony", "nikon", "panasonic", "og"))
+
+round(D * 100, 2)
+```
