@@ -1,0 +1,13 @@
+cff-version: "1.2.0"
+authors:
+- family-names: Schramm
+  given-names: Joshua Benjamin
+  orcid: "https://orcid.org/0000-0001-5602-4632"
+- family-names: Guhl
+  given-names: Daniel
+  orcid: "https://orcid.org/0000-0003-2114-9405"
+message: "If you use the scripts, please cite it as below."
+title: "*k*-MNL: A Grouped Fixed-Effects Approach to Heterogeneous Multinomial Logit Models in Choice-Based Conjoint Analysis"
+version: 1.0.0
+date-released: 2026-12-06
+url: "https://github.com/JoshSchramm94/kmnl-JOCM"
